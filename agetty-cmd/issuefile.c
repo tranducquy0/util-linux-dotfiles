@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <termios.h>
@@ -140,6 +141,304 @@ done:
 	return ret;
 }
 
+/*
+ * Centered, Ly-inspired login panel.  The colors below are regular ANSI
+ * colors so they follow the virtual console palette configured at boot.
+ */
+#define THEME_COLS_MIN		40
+#define THEME_COLS_MAX		72
+#define THEME_LINES		10
+#define THEME_FIELD_MAX		28
+
+#define THEME_RESET		"\033[0m"
+#define THEME_BG		"\033[40m"
+#define THEME_DIM		"\033[2;37m"
+#define THEME_TEXT		"\033[37m"
+#define THEME_TITLE		"\033[1;33m"
+#define THEME_BORDER		"\033[1;32m"
+#define THEME_FIELD		"\033[32m"
+
+struct theme_geom {
+	unsigned int cols;
+	unsigned int rows;
+	unsigned int width;
+	unsigned int top;
+	unsigned int left;
+};
+
+static unsigned int theme_input_row = 1;
+static unsigned int theme_input_col = 1;
+static const char *theme_vline = "│";
+
+bool agetty_theme_enabled(const struct agetty_options *op)
+{
+	if (!(op->flags & F_THEME))
+		return false;
+
+	return (op->flags & (F_VCONSOLE | F_THEME_FORCE)) != 0;
+}
+
+static void theme_write(const char *str)
+{
+	ul_write_all(STDOUT_FILENO, str, strlen(str));
+}
+
+static void theme_repeat(const char *str, size_t len, size_t count)
+{
+	while (count--)
+		ul_write_all(STDOUT_FILENO, str, len);
+}
+
+static void theme_cursor(unsigned int row, unsigned int col)
+{
+	char buf[64];
+	int len;
+
+	len = snprintf(buf, sizeof(buf), "\033[%u;%uH", row, col);
+	if (len > 0)
+		ul_write_all(STDOUT_FILENO, buf, (size_t) len);
+}
+
+static struct theme_geom theme_geometry(void)
+{
+	struct winsize ws;
+	struct theme_geom g;
+	unsigned int cols = 80;
+	unsigned int rows = 24;
+
+	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+		cols = ws.ws_col;
+		rows = ws.ws_row;
+	}
+
+	if (cols >= THEME_COLS_MIN + 8) {
+		g.width = cols - 8;
+		if (g.width > THEME_COLS_MAX)
+			g.width = THEME_COLS_MAX;
+	} else
+		g.width = cols > 4 ? cols - 4 : THEME_COLS_MIN;
+
+	if (g.width > cols)
+		g.width = cols > 2 ? cols - 2 : 2;
+
+	g.cols = cols;
+	g.rows = rows;
+	g.top = rows > THEME_LINES ? (rows - THEME_LINES) / 2 + 1 : 1;
+	g.left = cols > g.width ? (cols - g.width) / 2 + 1 : 1;
+
+	return g;
+}
+
+static size_t theme_width(const char *str)
+{
+	const unsigned char *p = (const unsigned char *) str;
+	size_t width = 0;
+
+	while (*p) {
+		if ((*p & 0xc0) != 0x80)
+			width++;
+		p++;
+	}
+	return width;
+}
+
+static void theme_truncate(char *str, size_t max_width)
+{
+	unsigned char *p = (unsigned char *) str;
+	size_t width = 0;
+
+	while (*p) {
+		if ((*p & 0xc0) != 0x80) {
+			if (width == max_width) {
+				*p = '\0';
+				return;
+			}
+			width++;
+		}
+		p++;
+	}
+}
+
+static char *theme_sanitize_line(const char *src, size_t len)
+{
+	char *dst;
+	size_t i = 0, j = 0;
+
+	dst = malloc(len + 1);
+	if (!dst)
+		agetty_log_err(_("failed to allocate memory: %m"));
+
+	while (i < len) {
+		unsigned char c = (unsigned char) src[i];
+
+		if (c == '\033') {
+			if (i + 1 < len && src[i + 1] == '[') {
+				i += 2;
+				while (i < len &&
+				       !((unsigned char) src[i] >= 0x40 &&
+					 (unsigned char) src[i] <= 0x7e))
+					i++;
+				if (i < len)
+					i++;
+			} else if (i + 1 < len && src[i + 1] == ']') {
+				i += 2;
+				while (i + 1 < len && src[i] != '\007' &&
+				       !(src[i] == '\033' && src[i + 1] == '\\'))
+					i++;
+				if (i + 1 < len)
+					i += src[i] == '\007' ? 1 : 2;
+				else
+					i = len;
+			} else
+				i++;
+			continue;
+		}
+		if (c == '\t') {
+			dst[j++] = ' ';
+			i++;
+			continue;
+		}
+		if (c < 0x20 || c == 0x7f) {
+			i++;
+			continue;
+		}
+		dst[j++] = src[i++];
+	}
+	dst[j] = '\0';
+	return dst;
+}
+
+static void theme_border(const struct theme_geom *g, unsigned int row,
+			 const char *left, const char *right, const char *fill)
+{
+	theme_cursor(row, g->left);
+	theme_write(THEME_BORDER);
+	theme_write(left);
+	theme_repeat(fill, strlen(fill), g->width - 2);
+	theme_write(right);
+	theme_write(THEME_RESET);
+}
+
+static void theme_blank(const struct theme_geom *g, unsigned int row)
+{
+	theme_cursor(row, g->left);
+	theme_write(THEME_BORDER);
+	theme_write(theme_vline);
+	theme_write(THEME_RESET);
+	theme_repeat(" ", 1, g->width - 2);
+	theme_write(THEME_BORDER);
+	theme_write(theme_vline);
+	theme_write(THEME_RESET);
+}
+
+static void theme_center_text(const struct theme_geom *g, unsigned int row,
+			      const char *text, const char *color)
+{
+	size_t inner = g->width > 4 ? g->width - 4 : 0;
+	size_t width, pad = 0;
+	char *copy;
+
+	copy = strdup(text);
+	if (!copy)
+		agetty_log_err(_("failed to allocate memory: %m"));
+	theme_truncate(copy, inner);
+	width = theme_width(copy);
+	if (width < inner)
+		pad = (inner - width) / 2;
+
+	theme_cursor(row, g->left);
+	theme_write(THEME_BORDER);
+	theme_write(theme_vline);
+	theme_write(THEME_RESET " ");
+	theme_repeat(" ", 1, pad);
+	theme_write(color);
+	theme_write(copy);
+	theme_write(THEME_RESET);
+	theme_repeat(" ", 1, inner - pad - width);
+	theme_write(" ");
+	theme_write(THEME_BORDER);
+	theme_write(theme_vline);
+	theme_write(THEME_RESET);
+	free(copy);
+}
+
+void agetty_theme_status(const char *message)
+{
+	struct theme_geom g = theme_geometry();
+
+	theme_center_text(&g, g.top + 8, message, THEME_DIM);
+	theme_cursor(theme_input_row, theme_input_col);
+}
+
+static void theme_draw_panel(const struct theme_geom *g, char **lines,
+			     unsigned int nlines, struct agetty_options *op,
+			     const char *hostname)
+{
+	char label[256];
+	const char *fill, *corner_tl, *corner_tr, *corner_bl, *corner_br;
+	const char *joint_l, *joint_r;
+	size_t inner = g->width > 4 ? g->width - 4 : 0;
+	size_t label_width, field;
+	unsigned int i;
+	bool unicode = (op->flags & (F_UTF8 | F_THEME_FORCE)) != 0;
+
+	fill = unicode ? "─" : "-";
+	corner_tl = unicode ? "╭" : "+";
+	corner_tr = unicode ? "╮" : "+";
+	corner_bl = unicode ? "╰" : "+";
+	corner_br = unicode ? "╯" : "+";
+	joint_l = unicode ? "├" : "+";
+	joint_r = unicode ? "┤" : "+";
+	theme_vline = unicode ? "│" : "|";
+
+	theme_write(THEME_RESET THEME_BG);
+	theme_border(g, g->top, corner_tl, corner_tr, fill);
+	theme_blank(g, g->top + 1);
+
+	for (i = 0; i < nlines; i++)
+		theme_center_text(g, g->top + 2 + i, lines[i],
+				  i == 0 ? THEME_TITLE : (i == 1 ? THEME_TEXT : THEME_DIM));
+	for (i = nlines; i < 3; i++)
+		theme_blank(g, g->top + 2 + i);
+
+	theme_border(g, g->top + 5, joint_l, joint_r, fill);
+	theme_blank(g, g->top + 6);
+
+	if (op->autolog)
+		snprintf(label, sizeof(label), "%s", _("automatic login"));
+	else if (hostname && *hostname)
+		snprintf(label, sizeof(label), "%s %s", hostname, LOGIN_PROMPT);
+	else
+		snprintf(label, sizeof(label), "%s", LOGIN_PROMPT);
+
+	theme_truncate(label, inner > 12 ? inner - 12 : 0);
+	label_width = theme_width(label);
+	field = inner > label_width + 2 ? inner - label_width - 2 : 4;
+	if (field > THEME_FIELD_MAX)
+		field = THEME_FIELD_MAX;
+
+	theme_cursor(g->top + 7, g->left);
+	theme_write(THEME_BORDER);
+	theme_write(theme_vline);
+	theme_write(THEME_RESET "  ");
+	theme_write(THEME_TITLE);
+	theme_write(label);
+	theme_write(THEME_FIELD);
+	theme_repeat("_", 1, field);
+	theme_write(THEME_RESET);
+	theme_repeat(" ", 1, inner - label_width - field);
+	theme_write(THEME_BORDER);
+	theme_write(theme_vline);
+	theme_write(THEME_RESET);
+
+	theme_blank(g, g->top + 8);
+	theme_border(g, g->top + 9, corner_bl, corner_br, fill);
+
+	theme_input_row = g->top + 7;
+	theme_input_col = g->left + 3 + label_width;
+	theme_cursor(theme_input_row, theme_input_col);
+}
+
 
 #ifdef ISSUEDIR_SUPPORT
 static int issuedir_filter(const struct dirent *d)
@@ -222,6 +521,13 @@ void agetty_print_issue_file(struct agetty_issue *ie __attribute__((__unused__))
 		/* Issue not in use, start with a new line. */
 		ul_write_all(STDOUT_FILENO, "\r\n", 2);
 	}
+}
+
+void agetty_print_issue_file_themed(struct agetty_issue *ie __attribute__((__unused__)),
+				    struct agetty_options *op __attribute__((__unused__)),
+				    struct termios *tp __attribute__((__unused__)),
+				    const char *hostname __attribute__((__unused__)))
+{
 }
 
 void agetty_eval_issue_file(struct agetty_issue *ie __attribute__((__unused__)),
@@ -322,6 +628,68 @@ void agetty_print_issue_file(struct agetty_issue *ie,
 		/* Wait till output is gone. */
 		tcsetattr(STDIN_FILENO, TCSADRAIN, tp);
 	}
+
+#ifdef AGETTY_RELOAD
+	free(ie->mem_old);
+	ie->mem_old = ie->mem;
+	ie->mem = NULL;
+	ie->mem_sz = 0;
+#else
+	free(ie->mem);
+	ie->mem = NULL;
+	ie->mem_sz = 0;
+#endif
+}
+
+void agetty_print_issue_file_themed(struct agetty_issue *ie,
+				    struct agetty_options *op,
+				    struct termios *tp __attribute__((__unused__)),
+				    const char *hostname)
+{
+	struct theme_geom g = theme_geometry();
+	char *lines[3] = { NULL, NULL, NULL };
+	unsigned int nlines = 0;
+	const char *p;
+	size_t remaining;
+	size_t max_width = g.width > 8 ? g.width - 8 : 1;
+	unsigned int i;
+
+	p = ie->mem ? ie->mem : "";
+	remaining = ie->mem_sz;
+	while (remaining > 0 && nlines < 3) {
+		const char *eol = memchr(p, '\n', remaining);
+		size_t len = eol ? (size_t) (eol - p) : remaining;
+		char *line = theme_sanitize_line(p, len);
+
+		theme_truncate(line, max_width);
+		if (*line)
+			lines[nlines++] = line;
+		else
+			free(line);
+
+		if (!eol)
+			break;
+		p = eol + 1;
+		remaining -= len + 1;
+	}
+
+	if (nlines == 0) {
+		char *pretty = read_os_release(op, "PRETTY_NAME");
+
+		if (!pretty) {
+			pretty = malloc(6);
+			if (!pretty)
+				agetty_log_err(_("failed to allocate memory: %m"));
+			memcpy(pretty, "Linux", 6);
+		}
+		theme_truncate(pretty, max_width);
+		lines[nlines++] = pretty;
+	}
+
+	theme_draw_panel(&g, lines, nlines, op, hostname);
+
+	for (i = 0; i < nlines; i++)
+		free(lines[i]);
 
 #ifdef AGETTY_RELOAD
 	free(ie->mem_old);
@@ -458,7 +826,9 @@ void agetty_show_issue(struct agetty_options *op)
 
 	agetty_eval_issue_file(&ie, op, &tp);
 
-	if (ie.mem_sz)
+	if (op->flags & F_THEME_FORCE)
+		agetty_print_issue_file_themed(&ie, op, &tp, NULL);
+	else if (ie.mem_sz)
 		ul_write_all(STDOUT_FILENO, ie.mem, ie.mem_sz);
 	if (ie.output)
 		fclose(ie.output);

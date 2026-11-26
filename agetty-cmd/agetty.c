@@ -34,10 +34,6 @@
 #include "widechar.h"
 
 
-/* Login prompt. */
-#define LOGIN_PROMPT		"login: "
-
-
 #ifdef AGETTY_RELOAD
 # include <sys/inotify.h>
 static int inotify_fd = AGETTY_RELOAD_FDNONE;
@@ -158,6 +154,8 @@ static void __attribute__((__noreturn__)) usage(void)
 	fputs(_(" -w, --wait-cr              wait carriage-return\n"), out);
 	fputs(_("     --nohints              do not print hints\n"), out);
 	fputs(_("     --nohostname           no hostname at all will be shown\n"), out);
+	fputs(_("     --theme                force the centered login panel\n"), out);
+	fputs(_("     --no-theme             use the traditional login prompt\n"), out);
 	fputs(_("     --long-hostname        show full qualified hostname\n"), out);
 	fputs(_("     --erase-chars <string> additional backspace chars\n"), out);
 	fputs(_("     --kill-chars <string>  additional kill chars\n"), out);
@@ -192,6 +190,8 @@ static void parse_args(int argc, char **argv, struct agetty_options *op)
 		LIST_SPEEDS_OPTION,
 		ISSUE_SHOW_OPTION,
 		NOLOGIN_MESSAGE_OPTION,
+		THEME_OPTION,
+		NOTHEME_OPTION,
 	};
 	static const struct option longopts[] = {
 		{  "8bits",	     no_argument,	 NULL,  '8'  },
@@ -224,6 +224,8 @@ static void parse_args(int argc, char **argv, struct agetty_options *op)
 		{  "wait-cr",	     no_argument,	 NULL,  'w'  },
 		{  "nohints",        no_argument,        NULL,  NOHINTS_OPTION },
 		{  "nohostname",     no_argument,	 NULL,  NOHOSTNAME_OPTION },
+		{  "theme",          no_argument,        NULL,  THEME_OPTION },
+		{  "no-theme",       no_argument,        NULL,  NOTHEME_OPTION },
 		{  "long-hostname",  no_argument,	 NULL,  LONGHOSTNAME_OPTION },
 		{  "reload",         no_argument,        NULL,  RELOAD_OPTION },
 		{  "version",	     no_argument,	 NULL,  VERSION_OPTION  },
@@ -337,6 +339,12 @@ static void parse_args(int argc, char **argv, struct agetty_options *op)
 		case NOHOSTNAME_OPTION:
 			op->flags |= F_NOHOSTNAME;
 			break;
+		case THEME_OPTION:
+			op->flags |= F_THEME | F_THEME_FORCE;
+			break;
+		case NOTHEME_OPTION:
+			op->flags &= ~(F_THEME | F_THEME_FORCE);
+			break;
 		case LONGHOSTNAME_OPTION:
 			op->flags |= F_LONGHNAME;
 			break;
@@ -432,7 +440,7 @@ int main(int argc, char **argv)
 	struct chardata chardata;		/* will be set by get_logname() */
 	struct termios termios;			/* terminal mode bits */
 	struct agetty_options options = {
-		.flags  =  F_ISSUE,		/* show /etc/issue (SYSV_STYLE) */
+		.flags  =  F_ISSUE | F_THEME,	/* show /etc/issue in a themed panel */
 		.login  =  _PATH_LOGIN,		/* default login program */
 		.tty    = "tty1"		/* default tty line */
 	};
@@ -664,15 +672,64 @@ static void wait_for_login_program(struct agetty_options *op)
 	}
 }
 
+static char *get_prompt_hostname(struct agetty_options *op)
+{
+	char *hn, *cn;
+
+	if (op->flags & F_NOHOSTNAME)
+		return NULL;
+
+	hn = agetty_xgethostname();
+	if (!hn)
+		return NULL;
+
+	if ((op->flags & F_LONGHNAME) == 0 || strchr(hn, '.') != NULL) {
+		if ((op->flags & F_LONGHNAME) == 0) {
+			cn = strchr(hn, '.');
+			if (cn)
+				*cn = '\0';
+		}
+		return hn;
+	}
+
+	{
+		struct addrinfo hints;
+		struct addrinfo *res = NULL;
+
+		memset(&hints, 0, sizeof(hints));
+		hints.ai_flags = AI_CANONNAME;
+
+		if (!getaddrinfo(hn, NULL, &hints, &res) && res && res->ai_canonname) {
+			cn = strdup(res->ai_canonname);
+			freeaddrinfo(res);
+			free(hn);
+			return cn;
+		}
+		if (res)
+			freeaddrinfo(res);
+	}
+
+	return hn;
+}
+
 static void do_prompt(struct agetty_issue *ie, struct agetty_options *op, struct termios *tp)
 {
+	char *hn = get_prompt_hostname(op);
+	bool themed = agetty_theme_enabled(op);
+
 #ifdef AGETTY_RELOAD
 again:
 #endif
-	agetty_print_issue_file(ie, op, tp);
+	if (themed)
+		agetty_print_issue_file_themed(ie, op, tp, hn);
+	else
+		agetty_print_issue_file(ie, op, tp);
 
 	if (op->flags & F_LOGINPAUSE) {
-		puts(_("[press ENTER to login]"));
+		if (themed)
+			agetty_theme_status(_("[press ENTER to login]"));
+		else
+			puts(_("[press ENTER to login]"));
 #ifdef AGETTY_RELOAD
 		/* reload issue */
 		if (!wait_for_term_input(ie, STDIN_FILENO)) {
@@ -717,47 +774,27 @@ again:
 			if ((kb & 0x01) && (kb & 0x10) == 0)
 				append(hint, sizeof(hint), ", ",  _("Scroll Lock on"));
 
-			if (*hint)
-				printf(_("Hint: %s\n\n"), hint);
+			if (*hint) {
+				if (themed)
+					agetty_theme_status(hint);
+				else
+					printf(_("Hint: %s\n\n"), hint);
+			}
 		}
 	}
 #endif /* KDGKBLED */
-	if ((op->flags & F_NOHOSTNAME) == 0) {
-		char *hn = agetty_xgethostname();
-
+	if (!themed) {
 		if (hn) {
-			char *dot = strchr(hn, '.');
-			char *cn = hn;
-			struct addrinfo *res = NULL;
-
-			if ((op->flags & F_LONGHNAME) == 0) {
-				if (dot)
-					*dot = '\0';
-
-			} else if (dot == NULL) {
-				struct addrinfo hints;
-
-				memset(&hints, 0, sizeof(hints));
-				hints.ai_flags = AI_CANONNAME;
-
-				if (!getaddrinfo(hn, NULL, &hints, &res)
-				    && res && res->ai_canonname)
-					cn = res->ai_canonname;
-			}
-
-			ul_write_all(STDOUT_FILENO, cn, strlen(cn));
+			ul_write_all(STDOUT_FILENO, hn, strlen(hn));
 			ul_write_all(STDOUT_FILENO, " ", 1);
-
-			if (res)
-				freeaddrinfo(res);
-			free(hn);
+		}
+		if (!op->autolog) {
+			/* Always show login prompt. */
+			ul_write_all(STDOUT_FILENO, LOGIN_PROMPT,
+					sizeof(LOGIN_PROMPT) - 1);
 		}
 	}
-	if (!op->autolog) {
-		/* Always show login prompt. */
-		ul_write_all(STDOUT_FILENO, LOGIN_PROMPT,
-				sizeof(LOGIN_PROMPT) - 1);
-	}
+	free(hn);
 }
 
 /* Select next baud rate. */

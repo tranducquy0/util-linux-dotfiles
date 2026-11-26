@@ -14,6 +14,9 @@
 
 #include "ttyutils.h"
 
+/* Login prompt. */
+#define LOGIN_PROMPT		"login: "
+
 /*
  * Some heuristics to find out what environment we are in: if it is not
  * System V, assume it is SunOS 4. The LOGIN_PROCESS is defined in System V
@@ -110,6 +113,8 @@ struct agetty_options {
 #define F_LONGHNAME	(1<<19) /* Show Full qualified hostname */
 #define F_NOHINTS	(1<<20) /* Don't print hints */
 #define F_REMOTE	(1<<21) /* Add '-h fakehost' to login(1) command line */
+#define F_THEME		(1<<22) /* Use the centered login panel on virtual consoles */
+#define F_THEME_FORCE	(1<<23) /* Use the login panel even outside virtual consoles */
 
 extern void agetty_exit_slowly(int code) __attribute__((__noreturn__));
 extern void agetty_log_err(const char *, ...) __attribute__((__noreturn__))
@@ -156,6 +161,12 @@ extern void agetty_next_speed(struct agetty_options *op, struct termios *tp);
 extern void agetty_erase_char(int visual_count, struct chardata *cp);
 
 extern void agetty_print_issue_file(struct agetty_issue *ie, struct agetty_options *op, struct termios *tp);
+extern void agetty_print_issue_file_themed(struct agetty_issue *ie,
+					   struct agetty_options *op,
+					   struct termios *tp,
+					   const char *hostname);
+extern bool agetty_theme_enabled(const struct agetty_options *op);
+extern void agetty_theme_status(const char *message);
 extern void agetty_eval_issue_file(struct agetty_issue *ie, struct agetty_options *op, struct termios *tp);
 extern void agetty_show_issue(struct agetty_options *op);
 #ifdef AGETTY_RELOAD
